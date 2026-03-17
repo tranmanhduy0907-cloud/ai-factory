@@ -1,0 +1,1 @@
+file '/home/tranmanhduy0907/audio-factory/output/tmp/theta_6hz_chunk0.wav'

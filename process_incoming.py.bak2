@@ -1,0 +1,263 @@
+import subprocess, sys, os, json
+from datetime import datetime
+from make_thumbnail import make_thumbnail, PRESETS as THUMB_PRESETS
+
+BINAURAL_MAP = {
+    "relax":      "theta_6hz",
+    "sleep":      "delta_2hz",
+    "focus":      "alpha_10hz",
+    "meditate":   "theta_4hz",
+    "morning":    "alpha_8hz",
+    "deep_sleep": "delta_2hz",
+    "campfire":   "theta_6hz",
+    "river_flow": "alpha_10hz",
+}
+THUMB_MAP = {
+    "relax":      "theta_6hz",
+    "sleep":      "delta_2hz",
+    "focus":      "alpha_10hz",
+    "meditate":   "theta_6hz",
+    "morning":    "alpha_10hz",
+    "deep_sleep": "delta_2hz",
+    "campfire":   "theta_6hz",
+    "river_flow": "alpha_10hz",
+}
+AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"}
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
+
+def run_cmd(cmd, label):
+    print(f"  ▶ {label}...")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"  ❌ {label}: {r.stderr[-400:]}")
+        sys.exit(1)
+    print(f"  ✅ {label} xong")
+    return r
+
+
+def get_duration(f):
+    r = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", f],
+        capture_output=True, text=True
+    )
+    try:
+        return float(json.loads(r.stdout)["format"]["duration"])
+    except:
+        return 180.0
+
+
+def ensure_binaural(preset, duration_min):
+    key = BINAURAL_MAP.get(preset, "theta_6hz")
+    f = f"output/{key}_{duration_min}min.wav"
+    if not os.path.exists(f):
+        run_cmd(["python3", "binaural.py", key, str(duration_min)], f"Binaural {key}")
+    else:
+        print(f"  ✅ Binaural đã có: {f}")
+    return f
+
+
+def ensure_thumbnail(preset):
+    key = THUMB_MAP.get(preset, "theta_6hz")
+    f = f"thumbnails/{key}.jpg"
+    if not os.path.exists(f):
+        h, s, freq, t = THUMB_PRESETS[key]
+        make_thumbnail(h, s, freq, f, t)
+    else:
+        print(f"  ✅ Thumbnail đã có: {f}")
+    return f
+
+
+def loop_src(src, duration_sec, out, is_video=False):
+    src_dur = get_duration(src)
+    loops = int(duration_sec / src_dur) + 2
+    print(f"  File gốc: {src_dur:.1f}s → loop {loops}x → {duration_sec//60:.0f} phút")
+    if is_video:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-stream_loop", str(loops), "-i", src,
+            "-t", str(duration_sec),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-c:a", "aac", "-b:a", "192k",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            out
+        ], "Loop video")
+    else:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-stream_loop", str(loops), "-i", src,
+            "-t", str(duration_sec),
+            "-ar", "44100", "-ac", "2",
+            out
+        ], "Loop audio")
+
+
+def process_audio(src, preset, duration_sec, ts):
+    base = os.path.splitext(os.path.basename(src))[0]
+    print("\n📂 Loại file: AUDIO")
+    print("Pipeline: Loop → Mix binaural → Thumbnail → MP4\n")
+
+    # Bước 1: Loop audio
+    print("[1/4] Loop audio...")
+    looped = f"output/tmp_looped_{ts}.wav"
+    loop_src(src, duration_sec, looped, False)
+
+    # Bước 2: Binaural beats
+    print("[2/4] Binaural beats...")
+    binaural = ensure_binaural(preset, duration_sec // 60)
+
+    # Bước 3: Mix
+    print("[3/4] Mix audio + binaural...")
+    mixed = f"output/mixed_{base}_{ts}.mp3"
+    run_cmd([
+        "ffmpeg", "-y",
+        "-i", looped, "-i", binaural,
+        "-filter_complex",
+        "[0:a]volume=0.72[nat];[1:a]volume=0.28[bin];[nat][bin]amix=inputs=2:duration=shortest[out]",
+        "-map", "[out]",
+        "-t", str(duration_sec),
+        "-ar", "44100", "-ac", "2",
+        "-codec:a", "libmp3lame", "-b:a", "192k",
+        mixed
+    ], "Mix layers")
+    os.remove(looped)
+
+    # Bước 4: Thumbnail + Video
+    print("[4/4] Render video...")
+    thumb = ensure_thumbnail(preset)
+    out = f"videos/output/{base}_{preset}_{ts}.mp4"
+    run_cmd([
+        "ffmpeg", "-y",
+        "-loop", "1", "-i", thumb,
+        "-i", mixed,
+        "-c:v", "libx264", "-tune", "stillimage",
+        "-vf", "movie=/home/tranmanhduy0907/audio-factory/assets/watermark.png[wm];[in][wm]overlay=W-w-20:H-h-20[out]",
+        "-preset", "ultrafast", "-crf", "28",
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        "-t", str(duration_sec),
+        out
+    ], "Render MP4")
+    return out, mixed, thumb
+
+
+def process_video(src, preset, duration_sec, ts):
+    base = os.path.splitext(os.path.basename(src))[0]
+    print("\n📂 Loại file: VIDEO")
+    print("Pipeline: Binaural → Loop video → Mix → MP4\n")
+
+    # Bước 1: Binaural
+    print("[1/3] Binaural beats...")
+    binaural = ensure_binaural(preset, duration_sec // 60)
+
+    # Bước 2: Loop video
+    print("[2/3] Loop video...")
+    looped = f"output/tmp_video_{ts}.mp4"
+    loop_src(src, duration_sec, looped, True)
+
+    # Bước 3: Ghép video + binaural
+    print("[3/3] Ghép video + binaural audio...")
+    out = f"videos/output/{base}_{preset}_{ts}.mp4"
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-select_streams", "a", "-show_streams", src],
+        capture_output=True, text=True
+    )
+    has_audio = len(probe.stdout.strip()) > 0
+
+    if has_audio:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", looped, "-i", binaural,
+            "-filter_complex",
+            "[0:a]volume=0.65[orig];[1:a]volume=0.35[bin];[orig][bin]amix=inputs=2:duration=shortest[outa]",
+            "-map", "0:v", "-map", "[outa]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", str(duration_sec), "-movflags", "+faststart",
+            out
+        ], "Mix video + audio gốc + binaural")
+    else:
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", looped, "-i", binaural,
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", str(duration_sec), "-movflags", "+faststart",
+            out
+        ], "Ghép video + binaural (không audio gốc)")
+
+    os.remove(looped)
+    thumb = ensure_thumbnail(preset)
+    return out, None, thumb
+
+
+def process(file_path, preset="relax", duration_min=60, mode="loop_binaural"):
+    if not os.path.exists(file_path):
+        print(f"❌ Không tìm thấy: {file_path}")
+        sys.exit(1)
+
+    ext = os.path.splitext(file_path)[1].lower()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    start = datetime.now()
+    duration_sec = duration_min * 60
+
+    for d in ["output", "thumbnails", "videos/output", "videos/incoming"]:
+        os.makedirs(d, exist_ok=True)
+
+    print(f"\n{'='*55}")
+    print(f"🎬 PROCESS INCOMING FILE")
+    print(f"   File  : {os.path.basename(file_path)}")
+    print(f"   Preset: {preset} | Duration: {duration_min} phút")
+    print(f"{'='*55}")
+
+    if ext in AUDIO_EXTS:
+        video_out, audio_out, thumb = process_audio(file_path, preset, duration_sec, ts)
+    elif ext in VIDEO_EXTS:
+        video_out, audio_out, thumb = process_video(file_path, preset, duration_sec, ts)
+    else:
+        print(f"❌ Định dạng không hỗ trợ: {ext}")
+        print(f"   Audio: {AUDIO_EXTS}")
+        print(f"   Video: {VIDEO_EXTS}")
+        sys.exit(1)
+
+    elapsed = int((datetime.now() - start).total_seconds())
+    size_mb = round(os.path.getsize(video_out) / (1024 * 1024), 1)
+
+    meta = {
+        "source_file": file_path,
+        "file_type": "audio" if ext in AUDIO_EXTS else "video",
+        "preset": preset,
+        "duration_min": duration_min,
+        "video_file": video_out,
+        "thumb_file": thumb,
+        "size_mb": size_mb,
+        "timestamp": ts,
+        "elapsed_sec": elapsed,
+    }
+    if audio_out:
+        meta["mixed_audio"] = audio_out
+
+    with open(video_out.replace(".mp4", ".json"), "w") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    print(f"\n{'='*55}")
+    print(f"🎉 HOÀN THÀNH!")
+    print(f"   Video : {video_out}")
+    print(f"   Size  : {size_mb} MB")
+    print(f"   Thời gian: {elapsed}s")
+    print(f"{'='*55}\n")
+
+    print("OUTPUT_JSON:" + json.dumps(meta))
+    return meta
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python3 process_incoming.py <file> [preset] [duration_min]")
+        sys.exit(1)
+    process(
+        sys.argv[1],
+        sys.argv[2] if len(sys.argv) > 2 else "relax",
+        int(sys.argv[3]) if len(sys.argv) > 3 else 60,
+    )

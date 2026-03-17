@@ -1,0 +1,17 @@
+venv/
+__pycache__/
+videos/incoming/*
+videos/output/*
+assets/nature/*
+samples/*
+*.mp4
+*.mp3
+*.wav
+*.jpg
+*.png
+*.json
+nohup.out
+C:Users*
+*.save
+*.bak*
+app.pyy
